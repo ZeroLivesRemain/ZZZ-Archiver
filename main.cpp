@@ -1,3 +1,4 @@
+#include "src/serialization/nanoka/manifest.hpp"
 #include "core/app.hpp"
 #include "src/dispatch/dispatch.hpp"
 #include "ui/home.hpp"
@@ -21,7 +22,14 @@ int main(int argc, char **argv) {
 
 	if (argc > 1 && std::string_view{argv[1]} == "--refresh-seed") {
 		try {
-			auto seeds = dispatch::deriveInitialSeeds();
+			// Optional second argument: the client version, e.g. OSPRODWin3.4.0 (default: the live version)
+			std::string gameVersion = argc > 2 ? std::string{argv[2]} : std::string{};
+			if (gameVersion.empty()) {
+				std::string live = serialization::NanokaManifest::get().zzz.live;
+				if (std::ranges::count(live, '.') < 2) live += ".0";
+				gameVersion = "OSPRODWin" + live;
+			}
+			auto seeds = dispatch::deriveInitialSeeds(gameVersion);
 			for (const auto &[title, seed]: seeds) {
 				debug::log("New seed for {}: {:016X}", title, seed);
 			}
