@@ -15,6 +15,7 @@ namespace appsettings {
 		bool autoUpdateData = true; // download new data files without asking
 		data::ExportSettings exportFilters{}; // last export settings used
 		bool exportExpanded = true; // Export settings section open (open on first run)
+		bool rawCapture = false;    // keep every game packet so it can be saved for a data update
 	};
 
 	inline std::filesystem::path path() {

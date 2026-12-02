@@ -13,10 +13,12 @@
 #include <vector>
 
 namespace dispatch {
-	constexpr std::string_view version = "OSPRODWin3.1.0";
 	constexpr std::string_view seed = "7b11a7d9aca1b9c1";
 	constexpr std::string_view token = "8c142d5ec794b386";
-	const std::string params = std::format("?version={}&rsa_ver=3&language=1&platform=3&seed={}&token={}&channel_id=1&sub_channel_id=1", version, seed, token);
+	// gameVersion like "OSPRODWin3.4.0": the gateway hands out the region keys for that client version.
+	inline std::string params(std::string_view gameVersion) {
+		return std::format("?version={}&rsa_ver=3&language=1&platform=3&seed={}&token={}&channel_id=1&sub_channel_id=1", gameVersion, seed, token);
+	}
 	constexpr std::string_view queryDispatchUrl = "https://globaldp-prod-os01.zenlesszonezero.com/query_dispatch";
 
 	struct QueryDispatchEntry {
@@ -53,8 +55,9 @@ namespace dispatch {
 
 	constexpr glz::opts parseOpts{.comments = true, .error_on_unknown_keys = false};
 
-	inline std::vector<std::pair<std::string, uint64_t>> deriveInitialSeeds() {
-		auto url = std::string{queryDispatchUrl} + std::string{params};
+	inline std::vector<std::pair<std::string, uint64_t>> deriveInitialSeeds(std::string_view gameVersion) {
+		const std::string params = dispatch::params(gameVersion);
+		auto url = std::string{queryDispatchUrl} + params;
 		auto queryDispatchResp = squi::Networking::get(url);
 		if (!queryDispatchResp.success) throw std::runtime_error("dispatch: " + queryDispatchResp.error);
 		if (queryDispatchResp.statusCode != 200) throw std::runtime_error("dispatch: HTTP " + std::to_string(queryDispatchResp.statusCode));
@@ -66,7 +69,7 @@ namespace dispatch {
 		std::vector<std::pair<std::string, uint64_t>> dispatchUrls;
 
 		for (const auto &entry: qdr.region_list) {
-			auto url = entry.dispatch_url + std::string{params};
+			auto url = entry.dispatch_url + params;
 
 			auto resp = squi::Networking::get(std::string{url});
 			if (!resp.success) throw std::runtime_error("dispatch: " + resp.error);

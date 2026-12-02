@@ -24,6 +24,7 @@
 namespace ui {
 	void Home::State::initState() {
 		settings = appsettings::load();
+		pcap.keepRawPackets = settings.rawCapture;
 		exportSettings = settings.exportFilters;
 		auto task = std::thread([this]() { guarded([&]() {
 			std::filesystem::path assetsPath = "assets";
@@ -422,6 +423,29 @@ namespace ui {
 						.title = "Update game data automatically",
 						.subtitle = "Downloads new decoding data after a game patch without asking.",
 					},
+					ExpanderItem{
+						.icon = toggle(settings.rawCapture, [this](bool v) {
+							settings.rawCapture = v;
+							std::scoped_lock lock{*pcap.dataMutex};
+							pcap.keepRawPackets = v;
+						}),
+						.title = "Record raw capture",
+						.subtitle = "Only for working out a new game version's data. Keeps every game packet from this run (turn on, then log in) so Save raw capture can write them to the exports folder. Uses more memory; leave off otherwise.",
+					},
+					!settings.rawCapture ? Child{} : Child{ExpanderItem{
+						.icon = Button{
+							.onClick = [this]() {
+								const auto file = autoexport::exportDir() / std::format("raw_capture_{}.json", autoexport::timestamp("%Y-%m-%d_%H-%M-%S"));
+								const size_t n = pcap.saveRawCapture(file);
+								setState([&]() {
+									rawCaptureMessage = n ? std::format("Saved {} packets to {}", n, file.filename().string()) : std::string{"Nothing to save yet: log in with Record raw capture on."};
+								});
+							},
+							.child = "Save raw capture",
+						},
+						.title = rawCaptureMessage.empty() ? std::string{"Save raw capture"} : rawCaptureMessage,
+						.subtitle = "Writes the recorded packets to the exports folder. They contain your own game session's traffic.",
+					}},
 				},
 			},
 		};

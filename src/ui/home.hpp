@@ -39,6 +39,7 @@ namespace ui {
 			Pcap::DecodeIssue decodeIssue = Pcap::DecodeIssue::none;// copy of pcap.decodeIssue() for the UI
 			bool checkingData = false;
 			std::string dataCheckMessage{};  // result of Check for updated data
+			std::string rawCaptureMessage{}; // result of Save raw capture
 			void saveUpdatedExport();
 
 			std::string loadError{};
