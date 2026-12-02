@@ -70,10 +70,13 @@ struct Pcap {
 	uint32_t messagesSeen = 0;           // game messages seen this capture
 	uint32_t messagesSinceLogin = 0;     // game messages since the last decrypted login
 	bool keyFailed = false;              // a login arrived but no region key decrypted it
+	bool loginFound = false;             // a login was decrypted this run
+	uint32_t loginProbes = 0;            // messages tried as the login when the login command isn't the known one
+	serialization::DecodedList decodedMessages;// recorded with keepRawPackets
 
 	[[nodiscard]] DecodeIssue decodeIssue() const {
-		if (keyFailed && !crypto::xorpad::initialSeed) return DecodeIssue::badKey;
-		if (!crypto::xorpad::initialSeed) return messagesSeen >= 3000 ? DecodeIssue::noLogin : DecodeIssue::none;
+		if (keyFailed && !loginFound) return DecodeIssue::badKey;
+		if (!loginFound) return messagesSeen >= 3000 ? DecodeIssue::noLogin : DecodeIssue::none;
 		if (!loginComplete() && messagesSinceLogin >= 600) return DecodeIssue::noLists;
 		return DecodeIssue::none;
 	}
@@ -160,13 +163,27 @@ struct Pcap {
 		std::ofstream out(file, std::ios::binary);
 		if (!out.is_open()) return 0;
 		out << buffer;
+		out.close();
+		serialization::DecodedList decoded;
+		{
+			std::scoped_lock lock{*dataMutex};
+			decoded = decodedMessages;
+		}
+		std::string decodedBuffer;
+		if (!glz::write_json(decoded, decodedBuffer)) {
+			auto decodedFile = file;
+			decodedFile.replace_extension(".decoded.json");
+			std::ofstream d(decodedFile, std::ios::binary);
+			if (d.is_open()) d << decodedBuffer;
+			debug::log("raw capture: {} decrypted messages written to {}", decoded.messages.size(), decodedFile.string());
+		}
 		debug::log("raw capture: {} packets written to {}", copy.packets.size(), file.string());
 		return copy.packets.size();
 	}
 
 	// Tries the remembered region key first, then every region in datamine.json. The right key is the one whose
 	// decrypted token response yields the RSA-encrypted server key (a wrong key gives garbage that never does).
-	inline bool detectRegionAndServerKey(auto body) {
+	inline bool detectRegionAndServerKey(auto body, bool probe = false) {
 		auto &datamine = serialization::Datamine::get();
 		std::vector<std::pair<std::string, uint64_t>> candidates;
 		if (crypto::xorpad::initialSeed) candidates.emplace_back("", *crypto::xorpad::initialSeed);
@@ -198,7 +215,8 @@ struct Pcap {
 		}
 		// None of the bundled keys worked: the game has probably updated. Ask the game's login gateway for the keys
 		// of the current live version (public, the same request the game makes) and try those too.
-		for (const auto &[region, seed]: gatewaySeeds()) {
+		// While probing, ask the gateway only once the bundled keys have had a fair chance.
+		for (const auto &[region, seed]: probe && loginProbes < 20 ? std::vector<std::pair<std::string, uint64_t>>{} : gatewaySeeds()) {
 			crypto::xorpad::initialSeed = seed;
 			auto decrypted = session.decryptBody(body);
 			try {
@@ -214,6 +232,7 @@ struct Pcap {
 			return true;
 		}
 		crypto::xorpad::initialSeed = previous;
+		if (probe) return false;// quietly: most probed messages aren't the login
 		{
 			std::scoped_lock lock{*dataMutex};
 			keyFailed = true;
@@ -370,11 +389,41 @@ struct Pcap {
 
 		// Login: the token response is the only packet encrypted with the region key alone. Every login starts a new
 		// session key, so reset and try the region keys (the remembered one first) until one decrypts it.
+		// After a patch the login may arrive under a new command ID. Until a login is found, try likely messages as
+		// the login too (a wrong guess simply fails to decrypt), and remember which command it was.
+		bool isLogin = messageHeader.commandId == datamine.cmdPlayerGetTokenScRsp;
+		if (!isLogin && !loginFound && messageHeader.bodyLength >= 64 && messageHeader.bodyLength <= 4096 && loginProbes < 400) {
+			++loginProbes;
+			auto saved = session;
+			session = crypto::Session{};
+			if (detectRegionAndServerKey(body, true)) {
+				isLogin = true;
+				debug::log("dispatch: the login arrived as command {} (data files say {})", messageHeader.commandId, datamine.cmdPlayerGetTokenScRsp);
+			} else {
+				session = saved;
+			}
+			if (isLogin) {
+				std::scoped_lock lock{*dataMutex};
+				decodedMessages.loginCmd = messageHeader.commandId;
+				loginFound = true;
+				++loginSerial;
+				keyFailed = false;
+				messagesSinceLogin = 0;
+				discsLoaded = enginesLoaded = agentsLoaded = false;
+				pendingChanges = 0;
+			}
+			if (isLogin) {
+				onEventUpdate.notify();
+				return;
+			}
+		}
 		if (messageHeader.commandId == datamine.cmdPlayerGetTokenScRsp) {
 			session = crypto::Session{};
 			if (detectRegionAndServerKey(body)) {
 				std::scoped_lock lock{*dataMutex};
 				++loginSerial;
+				loginFound = true;
+				decodedMessages.loginCmd = messageHeader.commandId;
 				keyFailed = false;
 				messagesSinceLogin = 0;
 				discsLoaded = enginesLoaded = agentsLoaded = false;
@@ -396,6 +445,10 @@ struct Pcap {
 		}
 
 		if (decrypted.empty()) return;
+		{
+			std::scoped_lock lock{*dataMutex};
+			if (keepRawPackets) decodedMessages.messages.push_back({messageHeader.commandId, decrypted});
+		}
 		auto fields = std::make_shared<google::protobuf::UnknownFieldSet>();
 		if (!fields->ParseFromArray(decrypted.data(), static_cast<int>(decrypted.size()))) {
 			debug::log("Failed to parse decrypted body as protobuf for cmd {} ({} bytes)", messageHeader.commandId, decrypted.size());
