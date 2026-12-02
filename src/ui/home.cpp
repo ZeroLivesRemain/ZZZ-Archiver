@@ -112,10 +112,12 @@ namespace ui {
 		bool complete = false;
 		uint32_t pending = 0;
 		std::optional<std::string> detected;
+		Pcap::DecodeIssue issue = Pcap::DecodeIssue::none;
 		{
 			std::scoped_lock lock{*pcap.dataMutex};
 			login = pcap.loginSerial;
 			complete = pcap.loginComplete();
+			issue = pcap.decodeIssue();
 			pending = pcap.pendingChanges;
 			detected = pcap.detectedRegion;
 		}
@@ -127,6 +129,7 @@ namespace ui {
 			std::scoped_lock lock{*statusMutex};
 			loginComplete = complete;
 			pendingChanges = pending;
+			decodeIssue = issue;
 		}
 
 		// The full export is written once per login, as soon as all three lists have arrived.
@@ -165,6 +168,7 @@ namespace ui {
 	std::string Home::State::statusHeadline() {
 		std::scoped_lock lock{*statusMutex};
 		if (!isCapturing) return "Capture is off";
+		if (!loginComplete && decodeIssue != Pcap::DecodeIssue::none) return "Can't read this game version yet";
 		if (!loginComplete) return "Waiting for login";
 		if (pendingChanges > 0) return std::format("{} change{} since the last save", pendingChanges, pendingChanges == 1 ? "" : "s");
 		if (!savedPath.empty()) return "Export saved";
@@ -175,10 +179,46 @@ namespace ui {
 		std::scoped_lock lock{*statusMutex};
 		const std::string file = savedPath.empty() ? std::string{} : std::filesystem::path(savedPath).filename().string();
 		if (!isCapturing) return "Press Start capture, then log in to Zenless Zone Zero.";
+		if (!loginComplete && decodeIssue != Pcap::DecodeIssue::none) {
+			const std::string version = serialization::Manifest::get().version;
+			const std::string what = decodeIssue == Pcap::DecodeIssue::badKey ? "Your login was seen but couldn't be decrypted"
+								   : decodeIssue == Pcap::DecodeIssue::noLists ? "You're logged in, but your discs, W-Engines and agents couldn't be read"
+																			   : "Game traffic is arriving, but no login has been recognised";
+			return std::format("{}. Zenless Zone Zero has probably updated past this data version ({}). Updated data files usually follow a game patch within a few days; press Check for updated data, or restart the Archiver later. If the game hasn't just updated, log out to the title screen and back in.", what, version);
+		}
 		if (!loginComplete) return "Launch Zenless Zone Zero and log in. If it's already open, log out to the title screen and back in.";
 		if (pendingChanges > 0) return file.empty() ? "Press Save updated export to write the file." : std::format("Press Save updated export to write a new file. Last saved at {}: {}", savedTime, file);
 		if (!savedPath.empty()) return std::format("{} · saved at {} as {}. Changes you make in game are tracked while capture runs.", savedSummary, savedTime, file);
 		return "Press Save updated export to write the file.";
+	}
+
+	void Home::State::checkForDataUpdate() {
+		setState([&]() {
+			checkingData = true;
+			dataCheckMessage = "Checking for updated data files…";
+		});
+		auto task = std::thread([this]() { guarded([&]() {
+			auto finish = [&](std::string message) {
+				debug::log("data check: {}", message);
+				setState([&]() {
+					checkingData = false;
+					dataCheckMessage = std::move(message);
+				});
+			};
+			const std::string localVersion = serialization::Manifest::get().version;
+			auto latestManifest = util::serializable::fromNetwork<serialization::Manifest>(serialization::manifestUrl);
+			if (!latestManifest) return finish("Couldn't reach the data server. Check your connection and try again.");
+			if (!(util::Version::parse(localVersion) < util::Version::parse(latestManifest->version)))
+				return finish(std::format("No newer data yet: this is still version {}. Updated data usually follows a game patch within a few days.", localVersion));
+			auto latestDatamine = util::serializable::fromNetwork<serialization::Datamine>(serialization::datamineUrl);
+			auto latestProto = util::serializable::fromNetwork<std::vector<serialization::ProtoEntry>>(serialization::protoUrl);
+			if (!latestDatamine || !latestProto) return finish("Found newer data but the download failed. Try again in a moment.");
+			util::serializable::toFile(*latestManifest, serialization::manifestPath);
+			util::serializable::toFile(*latestDatamine, serialization::dataminePath);
+			util::serializable::toFile(*latestProto, serialization::protoPath);
+			finish(std::format("Data for version {} is installed. Close and reopen the Archiver, then log in again.", latestManifest->version));
+		}); });
+		task.detach();
 	}
 
 	void Home::State::updateData() {
@@ -328,8 +368,21 @@ namespace ui {
 								},
 								.child = "Open exports folder",
 							},
+							// Only when the capture can't read this game version (usually just after a patch)
+							decodeIssue == Pcap::DecodeIssue::none || loginComplete ? Child{} : Child{Button{
+								.disabled = checkingData,
+								.onClick = [this]() {
+									checkForDataUpdate();
+								},
+								.child = "Check for updated data",
+							}},
 						},
 					},
+					dataCheckMessage.empty() ? Child{} : Child{Text{
+						.text = dataCheckMessage,
+						.lineWrap = true,
+						.color = Color(0xFFFFFFB4),
+					}},
 				},
 			},
 		};

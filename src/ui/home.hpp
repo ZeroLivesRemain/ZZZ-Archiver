@@ -36,6 +36,9 @@ namespace ui {
 			uint32_t autoSavedLogin = 0;     // loginSerial of the last login that was auto-saved
 			uint32_t pendingChanges = 0;     // copy of pcap.pendingChanges for the UI
 			bool loginComplete = false;      // copy of pcap.loginComplete() for the UI
+			Pcap::DecodeIssue decodeIssue = Pcap::DecodeIssue::none;// copy of pcap.decodeIssue() for the UI
+			bool checkingData = false;
+			std::string dataCheckMessage{};  // result of Check for updated data
 			void saveUpdatedExport();
 
 			std::string loadError{};
@@ -50,6 +53,7 @@ namespace ui {
 			void initState() override;
 
 			void updateData();
+			void checkForDataUpdate();       // mid-session: download newer data files; they're used after a restart
 			void initializeData();
 
 			void dispose() override {

@@ -61,6 +61,19 @@ struct Pcap {
 	// removals. Reliquary Archiver reads Star Rail's del_relic_list / del_equipment_list by name; ZZZ's names are
 	// obfuscated, so the role of each list is inferred instead.
 	std::unordered_map<int32_t, int> removalListKind;
+	// Signs that this game version is newer than the data files (nap.json / datamine.json). After a patch the
+	// command IDs, region keys and field numbers change, and nothing decodes until updated files are published.
+	enum class DecodeIssue { none, noLogin, badKey, noLists };
+	uint32_t messagesSeen = 0;           // game messages seen this capture
+	uint32_t messagesSinceLogin = 0;     // game messages since the last decrypted login
+	bool keyFailed = false;              // a login arrived but no region key decrypted it
+
+	[[nodiscard]] DecodeIssue decodeIssue() const {
+		if (keyFailed && !crypto::xorpad::initialSeed) return DecodeIssue::badKey;
+		if (!crypto::xorpad::initialSeed) return messagesSeen >= 3000 ? DecodeIssue::noLogin : DecodeIssue::none;
+		if (!loginComplete() && messagesSinceLogin >= 600) return DecodeIssue::noLists;
+		return DecodeIssue::none;
+	}
 
 	[[nodiscard]] bool loginComplete() const {
 		return discsLoaded && enginesLoaded && agentsLoaded;
@@ -143,7 +156,11 @@ struct Pcap {
 			return true;
 		}
 		crypto::xorpad::initialSeed = previous;
-		debug::log("dispatch: no region key decrypted the login response");
+		{
+			std::scoped_lock lock{*dataMutex};
+			keyFailed = true;
+		}
+		debug::log("dispatch: no region key decrypted the login response (the game may have updated past this data version)");
 		return false;
 	}
 
@@ -277,6 +294,15 @@ struct Pcap {
 	inline void processMessageBody(std::span<const uint8_t> messageBytes, int64_t unixSeconds) {
 		if (messageBytes.size() < KCP::MessageHeader::size) return;
 		KCP::MessageHeader messageHeader = KCP::MessageHeader::fromBytes(messageBytes);
+		bool recheck = false;
+		{
+			std::scoped_lock lock{*dataMutex};
+			++messagesSeen;
+			++messagesSinceLogin;
+			recheck = messagesSeen % 200 == 0;
+		}
+		// Re-check the status now and then, so a stuck capture can explain itself (outside the lock: the handler takes it).
+		if (recheck) onEventUpdate.notify();
 
 		auto body = messageBytes
 				  | std::views::drop(KCP::MessageHeader::size + messageHeader.headLength)
@@ -291,6 +317,8 @@ struct Pcap {
 			if (detectRegionAndServerKey(body)) {
 				std::scoped_lock lock{*dataMutex};
 				++loginSerial;
+				keyFailed = false;
+				messagesSinceLogin = 0;
 				discsLoaded = enginesLoaded = agentsLoaded = false;
 				pendingChanges = 0;
 			}
