@@ -2,6 +2,7 @@
 #include "core/clipboard.hpp"
 #include "serialization/datamine.hpp"
 #include "serialization/manifest.hpp"
+#include "util/update.hpp"
 #include "serialization/zod/IZOD.hpp"
 #include "theme.hpp"
 #include "ui/exportSettings.hpp"
@@ -24,6 +25,7 @@
 namespace ui {
 	void Home::State::initState() {
 		settings = appsettings::load();
+		pcap.keepRawPackets = settings.rawCapture;
 		exportSettings = settings.exportFilters;
 		auto task = std::thread([this]() { guarded([&]() {
 			std::filesystem::path assetsPath = "assets";
@@ -32,10 +34,8 @@ namespace ui {
 			}
 
 			auto localManifest = serialization::Manifest::get();
-			auto latestManifest = util::serializable::fromNetwork<serialization::Manifest>(serialization::manifestUrl);
-			auto localVersion = util::Version::parse(localManifest.version);
-			auto latestVersion = latestManifest ? util::Version::parse(latestManifest->version) : localVersion;
-			if (localVersion < latestVersion) {
+			dataOffer = update::newestData();// this fork's data and upstream's; the newest wins
+			if (dataOffer && update::newer(dataOffer->manifest, localManifest)) {
 				if (settings.autoUpdateData) {
 					autoUpdatePending = true;
 				} else {
@@ -53,8 +53,10 @@ namespace ui {
 				handleCaptureEvent();
 				setState();
 			});
+			auto app = update::newestApp();
 			setState([&]() {
 				isLoading = false;
+				appOffer = app;
 			});
 			if (autoUpdatePending) {
 				autoUpdatePending = false;
@@ -112,10 +114,12 @@ namespace ui {
 		bool complete = false;
 		uint32_t pending = 0;
 		std::optional<std::string> detected;
+		Pcap::DecodeIssue issue = Pcap::DecodeIssue::none;
 		{
 			std::scoped_lock lock{*pcap.dataMutex};
 			login = pcap.loginSerial;
 			complete = pcap.loginComplete();
+			issue = pcap.decodeIssue();
 			pending = pcap.pendingChanges;
 			detected = pcap.detectedRegion;
 		}
@@ -127,6 +131,14 @@ namespace ui {
 			std::scoped_lock lock{*statusMutex};
 			loginComplete = complete;
 			pendingChanges = pending;
+			decodeIssue = issue;
+		}
+		// The game can't be read (usually right after a patch): install an update by itself if one exists.
+		// Only a login that was seen but couldn't be read pauses capture when there's nothing to install;
+		// "no login recognised" can also mean capture started after the login, so capture keeps running then.
+		if (!complete && issue != Pcap::DecodeIssue::none && !autoRecoverStarted) {
+			autoRecoverStarted = true;
+			checkForUpdates(true, issue == Pcap::DecodeIssue::badKey || issue == Pcap::DecodeIssue::noLists);
 		}
 
 		// The full export is written once per login, as soon as all three lists have arrived.
@@ -164,7 +176,9 @@ namespace ui {
 	// The status card: one short headline, then the details on a wrapped line of their own.
 	std::string Home::State::statusHeadline() {
 		std::scoped_lock lock{*statusMutex};
+		if (waitingForUpdate) return "Waiting for an update";
 		if (!isCapturing) return "Capture is off";
+		if (!loginComplete && decodeIssue != Pcap::DecodeIssue::none) return "Can't read this game version yet";
 		if (!loginComplete) return "Waiting for login";
 		if (pendingChanges > 0) return std::format("{} change{} since the last save", pendingChanges, pendingChanges == 1 ? "" : "s");
 		if (!savedPath.empty()) return "Export saved";
@@ -174,11 +188,114 @@ namespace ui {
 	std::string Home::State::statusDetail() {
 		std::scoped_lock lock{*statusMutex};
 		const std::string file = savedPath.empty() ? std::string{} : std::filesystem::path(savedPath).filename().string();
+		if (waitingForUpdate) return "Zenless Zone Zero has updated past what this version of the Archiver can read, and no update is out yet. Capture is paused and your last export is unchanged. The Archiver checks every 30 minutes and installs the update by itself.";
 		if (!isCapturing) return "Press Start capture, then log in to Zenless Zone Zero.";
+		if (!loginComplete && decodeIssue != Pcap::DecodeIssue::none) {
+			const std::string version = serialization::Manifest::get().version;
+			const std::string what = decodeIssue == Pcap::DecodeIssue::badKey ? "Your login was seen but couldn't be decrypted"
+								   : decodeIssue == Pcap::DecodeIssue::noLists ? "You're logged in, but your discs, W-Engines and agents couldn't be read"
+																			   : "Game traffic is arriving, but no login has been recognised";
+			return std::format("{}. Zenless Zone Zero has probably updated past this data version ({}). The Archiver looks for an update by itself and installs it if there is one. If the game hasn't just updated, log out to the title screen and back in.", what, version);
+		}
 		if (!loginComplete) return "Launch Zenless Zone Zero and log in. If it's already open, log out to the title screen and back in.";
 		if (pendingChanges > 0) return file.empty() ? "Press Save updated export to write the file." : std::format("Press Save updated export to write a new file. Last saved at {}: {}", savedTime, file);
 		if (!savedPath.empty()) return std::format("{} · saved at {} as {}. Changes you make in game are tracked while capture runs.", savedSummary, savedTime, file);
 		return "Press Save updated export to write the file.";
+	}
+
+	void Home::State::checkForDataUpdate() {
+		checkForUpdates(false, false);
+	}
+
+	// Looks for newer data (fork or upstream) and a newer program build, and installs what it finds.
+	// Data loaded at startup can't be swapped mid-session, so any install ends with a restart.
+	// automatic: started because the game couldn't be read (the user's rule: install without asking).
+	// severe: the login was seen but couldn't be read; with nothing to install, capture pauses until an update comes out.
+	void Home::State::checkForUpdates(bool automatic, bool severe) {
+		if (updating) return;
+		setState([&]() {
+			updating = true;
+			checkingData = true;
+			dataCheckMessage = "Checking for updates…";
+		});
+		auto task = std::thread([this, automatic, severe]() { guarded([&]() {
+			auto finish = [&](std::string message, bool wait) {
+				debug::log("update check: {}", message);
+				setState([&]() {
+					updating = false;
+					checkingData = false;
+					dataCheckMessage = std::move(message);
+					if (wait) {
+						waitingForUpdate = true;
+						if (isCapturing) pcap.stop();
+						isCapturing = false;
+					}
+				});
+				if (wait) startRecheckLoop();
+			};
+			auto offer = update::newestData();
+			if (offer && update::newer(offer->manifest, serialization::Manifest::get())) {
+				setState([&]() { dataCheckMessage = std::format("Installing data for game version {}…", offer->manifest.version); });
+				if (auto err = update::installData(*offer); !err.empty()) return finish("Found newer data, but " + err + ". Try again in a moment.", false);
+				setState([&]() { dataCheckMessage = "Data updated. Restarting…"; });
+				pcap.stop();
+				update::restart();
+				return;
+			}
+			auto app = update::newestApp();
+			if (app) {
+				setState([&]() {
+					appOffer = app;
+					dataCheckMessage = std::format("Installing program build {}…", app->build);
+				});
+				if (auto err = update::installApp(*app); !err.empty()) return finish("Found build " + std::to_string(app->build) + ", but " + err + ".", automatic && severe);
+				setState([&]() { dataCheckMessage = "Program updated. Restarting…"; });
+				pcap.stop();
+				update::restart();
+				return;
+			}
+			const std::string version = serialization::Manifest::get().version;
+			if (automatic && severe)
+				return finish(std::format("No update for this game version is out yet (installed data: {}). Capture is paused; the Archiver checks every 30 minutes and installs the update by itself. Your last export is unchanged.", version), true);
+			finish(std::format("You're up to date (data {}{}). Updated data usually follows a game patch within a few days.", version, update::currentBuild ? std::format(", program build {}", update::currentBuild) : std::string{}), false);
+		}); });
+		task.detach();
+	}
+
+	void Home::State::installAppUpdate() {
+		if (!appOffer || updating) return;
+		const auto offer = *appOffer;
+		setState([&]() {
+			updating = true;
+			updateMessage = std::format("Installing build {}…", offer.build);
+		});
+		auto task = std::thread([this, offer]() { guarded([&]() {
+			if (auto err = update::installApp(offer); !err.empty()) {
+				setState([&]() {
+					updating = false;
+					updateMessage = "Update failed: " + err + ".";
+				});
+				return;
+			}
+			setState([&]() { updateMessage = "Updated. Restarting…"; });
+			pcap.stop();
+			update::restart();
+		}); });
+		task.detach();
+	}
+
+	// While waiting for an update: check again every 30 minutes (installs and restarts when one appears).
+	void Home::State::startRecheckLoop() {
+		if (recheckRunning->exchange(true)) return;
+		auto flag = recheckRunning;
+		std::thread([this, flag]() {
+			for (;;) {
+				for (int i = 0; i < 30 * 60 && waitingForUpdate; ++i) std::this_thread::sleep_for(std::chrono::seconds(1));
+				if (!waitingForUpdate) break;
+				checkForUpdates(true, true);
+			}
+			flag->store(false);
+		}).detach();
 	}
 
 	void Home::State::updateData() {
@@ -186,40 +303,9 @@ namespace ui {
 			isLoading = true;
 		});
 		auto task = std::thread([this]() { guarded([&]() {
-			auto latestManifest = util::serializable::fromNetwork<serialization::Manifest>(serialization::manifestUrl);
-			if (!latestManifest) {
-				debug::log("Failed to fetch latest manifest.json");
-				setState([&]() {
-					isLoading = false;
-				});
-				applySavedRegionAndAutoStart();
-				return;
+			if (dataOffer) {
+				if (auto err = update::installData(*dataOffer); !err.empty()) debug::log("Data update failed: {}", err);
 			}
-
-			auto latestDatamine = util::serializable::fromNetwork<serialization::Datamine>(serialization::datamineUrl);
-			if (!latestDatamine) {
-				debug::log("Failed to fetch latest datamine.json");
-				setState([&]() {
-					isLoading = false;
-				});
-				applySavedRegionAndAutoStart();
-				return;
-			}
-
-			auto latestProto = util::serializable::fromNetwork<std::vector<serialization::ProtoEntry>>(serialization::protoUrl);
-			if (!latestProto) {
-				debug::log("Failed to fetch latest nap.json");
-				setState([&]() {
-					isLoading = false;
-				});
-				applySavedRegionAndAutoStart();
-				return;
-			}
-
-			util::serializable::toFile(*latestManifest, serialization::manifestPath);
-			util::serializable::toFile(*latestDatamine, serialization::dataminePath);
-			util::serializable::toFile(*latestProto, serialization::protoPath);
-
 			serialization::NanokaData::get();
 			serialization::Datamine::get();
 			serialization::Proto::get();
@@ -311,9 +397,10 @@ namespace ui {
 									pcap.listen();
 									setState([&]() {
 										isCapturing = true;
+										waitingForUpdate = false;
 									});
 								},
-								.child = "Start capture",
+								.child = waitingForUpdate ? "Resume capture anyway" : "Start capture",
 							}},
 							Button{
 								.disabled = !loginComplete,
@@ -328,8 +415,40 @@ namespace ui {
 								},
 								.child = "Open exports folder",
 							},
+							// Only when the capture can't read this game version (usually just after a patch)
+							(decodeIssue == Pcap::DecodeIssue::none || loginComplete) && !waitingForUpdate ? Child{} : Child{Button{
+								.disabled = checkingData,
+								.onClick = [this]() {
+									checkForUpdates(false, false);
+								},
+								.child = waitingForUpdate ? "Check now" : "Check for updates",
+							}},
 						},
 					},
+					dataCheckMessage.empty() ? Child{} : Child{Text{
+						.text = dataCheckMessage,
+						.lineWrap = true,
+						.color = Color(0xFFFFFFB4),
+					}},
+					// A newer program build: offered here; installed automatically only when the game can't be read
+					!appOffer || waitingForUpdate ? Child{} : Child{Row{
+						.widget{.height = Size::Wrap},
+						.crossAxisAlignment = Flex::Alignment::center,
+						.spacing = 8.f,
+						.children{
+							Text{
+								.text = updateMessage.empty() ? std::format("Update available: build {} (you have build {}).", appOffer->build, update::currentBuild) : updateMessage,
+								.lineWrap = true,
+							},
+							Button{
+								.disabled = updating,
+								.onClick = [this]() {
+									installAppUpdate();
+								},
+								.child = "Install and restart",
+							},
+						},
+					}},
 				},
 			},
 		};
@@ -367,8 +486,35 @@ namespace ui {
 					ExpanderItem{
 						.icon = toggle(settings.autoUpdateData, [this](bool v) { settings.autoUpdateData = v; }),
 						.title = "Update game data automatically",
-						.subtitle = "Downloads new decoding data after a game patch without asking.",
+						.subtitle = "Downloads new decoding data after a game patch without asking. If the game can't be read at all, updates are installed automatically either way.",
 					},
+					ExpanderItem{
+						.title = update::currentBuild ? std::format("Program version: build {}", update::currentBuild) : std::string{"Program version: local build (doesn't update itself)"},
+						.subtitle = std::format("Updates come from github.com/{} and are installed only if their signature checks out. Data: game version {}.", update::repo, serialization::Manifest::get().version),
+					},
+					ExpanderItem{
+						.icon = toggle(settings.rawCapture, [this](bool v) {
+							settings.rawCapture = v;
+							std::scoped_lock lock{*pcap.dataMutex};
+							pcap.keepRawPackets = v;
+						}),
+						.title = "Record raw capture",
+						.subtitle = "Only for working out a new game version's data. Keeps every game packet from this run (turn on, then log in) so Save raw capture can write them to the exports folder. Uses more memory; leave off otherwise.",
+					},
+					!settings.rawCapture ? Child{} : Child{ExpanderItem{
+						.icon = Button{
+							.onClick = [this]() {
+								const auto file = autoexport::exportDir() / std::format("raw_capture_{}.json", autoexport::timestamp("%Y-%m-%d_%H-%M-%S"));
+								const size_t n = pcap.saveRawCapture(file);
+								setState([&]() {
+									rawCaptureMessage = n ? std::format("Saved {} packets to {}", n, file.filename().string()) : std::string{"Nothing to save yet: log in with Record raw capture on."};
+								});
+							},
+							.child = "Save raw capture",
+						},
+						.title = rawCaptureMessage.empty() ? std::string{"Save raw capture"} : rawCaptureMessage,
+						.subtitle = "Writes the recorded packets to the exports folder. They contain your own game session's traffic.",
+					}},
 				},
 			},
 		};

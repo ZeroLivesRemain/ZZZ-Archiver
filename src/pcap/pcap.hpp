@@ -3,6 +3,8 @@
 #include "../crypto/session.hpp"
 #include "../crypto/xorProtoFields.hpp"
 #include "../data/agent.hpp"
+#include "../dispatch/dispatch.hpp"
+#include "../serialization/nanoka/manifest.hpp"
 #include "../data/disc.hpp"
 #include "../data/engine.hpp"
 #include "../kcp/kcp.hpp"
@@ -16,6 +18,7 @@
 #include "google/protobuf/unknown_field_set.h"
 #include "observer.hpp"
 #include <algorithm>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <memory>
@@ -52,7 +55,7 @@ struct Pcap {
 	// Guards discs / engines / agents and the counters below: packets are decoded on the capture thread while the
 	// UI reads and exports on its own thread. Held in a shared_ptr so the widget state stays movable.
 	std::shared_ptr<std::mutex> dataMutex = std::make_shared<std::mutex>();
-	bool keepRawPackets = false;         // only for debugging: holding every packet makes a long session's memory grow
+	bool keepRawPackets = false;         // "Record raw capture": keep every game packet (guarded by dataMutex)
 	uint32_t loginSerial = 0;            // +1 each time a login is seen; a new login means new full lists
 	bool discsLoaded = false, enginesLoaded = false, agentsLoaded = false;
 	uint32_t pendingChanges = 0;         // changes merged from sync notifications since the last save
@@ -61,6 +64,22 @@ struct Pcap {
 	// removals. Reliquary Archiver reads Star Rail's del_relic_list / del_equipment_list by name; ZZZ's names are
 	// obfuscated, so the role of each list is inferred instead.
 	std::unordered_map<int32_t, int> removalListKind;
+	// Signs that this game version is newer than the data files (nap.json / datamine.json). After a patch the
+	// command IDs, region keys and field numbers change, and nothing decodes until updated files are published.
+	enum class DecodeIssue { none, noLogin, badKey, noLists };
+	uint32_t messagesSeen = 0;           // game messages seen this capture
+	uint32_t messagesSinceLogin = 0;     // game messages since the last decrypted login
+	bool keyFailed = false;              // a login arrived but no region key decrypted it
+	bool loginFound = false;             // a login was decrypted this run
+	uint32_t loginProbes = 0;            // messages tried as the login when the login command isn't the known one
+	serialization::DecodedList decodedMessages;// recorded with keepRawPackets
+
+	[[nodiscard]] DecodeIssue decodeIssue() const {
+		if (keyFailed && !loginFound) return DecodeIssue::badKey;
+		if (!loginFound) return messagesSeen >= 3000 ? DecodeIssue::noLogin : DecodeIssue::none;
+		if (!loginComplete() && messagesSinceLogin >= 600) return DecodeIssue::noLists;
+		return DecodeIssue::none;
+	}
 
 	[[nodiscard]] bool loginComplete() const {
 		return discsLoaded && enginesLoaded && agentsLoaded;
@@ -110,9 +129,61 @@ struct Pcap {
 		}
 	}
 
+	// Region keys for the live game version from the login gateway, fetched once per run (empty if unreachable).
+	inline const std::vector<std::pair<std::string, uint64_t>> &gatewaySeeds() {
+		static const std::vector<std::pair<std::string, uint64_t>> seeds = []() {
+			std::vector<std::pair<std::string, uint64_t>> out;
+			std::string live = serialization::NanokaManifest::get().zzz.live;// e.g. "3.4"
+			if (live.empty()) return out;
+			if (std::ranges::count(live, '.') < 2) live += ".0";
+			const std::string gameVersion = "OSPRODWin" + live;
+			try {
+				out = dispatch::deriveInitialSeeds(gameVersion);
+				for (const auto &[region, seed]: out) debug::log("dispatch: gateway key for {} ({}): {:016X}", region, gameVersion, seed);
+			} catch (const std::exception &e) {
+				debug::log("dispatch: couldn't get gateway keys for {}: {}", gameVersion, e.what());
+			}
+			return out;
+		}();
+		return seeds;
+	}
+
+	// Writes every game packet recorded this run (with "Record raw capture" on) to a file, for working out a new
+	// game version's message layout. Returns the number of packets written.
+	inline size_t saveRawCapture(const std::filesystem::path &file) {
+		serialization::PacketList copy;
+		{
+			std::scoped_lock lock{*dataMutex};
+			copy = capturedPackets;
+		}
+		std::string buffer;
+		if (glz::write_json(copy, buffer)) return 0;
+		std::error_code dirError;
+		std::filesystem::create_directories(file.parent_path(), dirError);
+		std::ofstream out(file, std::ios::binary);
+		if (!out.is_open()) return 0;
+		out << buffer;
+		out.close();
+		serialization::DecodedList decoded;
+		{
+			std::scoped_lock lock{*dataMutex};
+			decoded = decodedMessages;
+		}
+		std::string decodedBuffer;
+		if (!glz::write_json(decoded, decodedBuffer)) {
+			auto decodedFile = file;
+			decodedFile.replace_extension(".decoded.json");
+			std::ofstream d(decodedFile, std::ios::binary);
+			if (d.is_open()) d << decodedBuffer;
+			debug::log("raw capture: {} decrypted messages written to {}", decoded.messages.size(), decodedFile.string());
+		}
+		debug::log("raw capture: {} packets written to {}", copy.packets.size(), file.string());
+		return copy.packets.size();
+	}
+
 	// Tries the remembered region key first, then every region in datamine.json. The right key is the one whose
 	// decrypted token response yields the RSA-encrypted server key (a wrong key gives garbage that never does).
-	inline bool detectRegionAndServerKey(auto body) {
+	inline bool detectRegionAndServerKey(auto body, bool probe = false) {
 		auto &datamine = serialization::Datamine::get();
 		std::vector<std::pair<std::string, uint64_t>> candidates;
 		if (crypto::xorpad::initialSeed) candidates.emplace_back("", *crypto::xorpad::initialSeed);
@@ -142,8 +213,31 @@ struct Pcap {
 			debug::log("dispatch: login decrypted with the {} key; server_rand_key={:016X}", name, *session.serverRandKey);
 			return true;
 		}
+		// None of the bundled keys worked: the game has probably updated. Ask the game's login gateway for the keys
+		// of the current live version (public, the same request the game makes) and try those too.
+		// While probing, ask the gateway only once the bundled keys have had a fair chance.
+		for (const auto &[region, seed]: probe && loginProbes < 20 ? std::vector<std::pair<std::string, uint64_t>>{} : gatewaySeeds()) {
+			crypto::xorpad::initialSeed = seed;
+			auto decrypted = session.decryptBody(body);
+			try {
+				session.serverRandKey = session.extractServerRandKey(std::span<const uint8_t>{decrypted});
+			} catch (const std::exception &) {
+				continue;
+			}
+			{
+				std::scoped_lock lock{*dataMutex};
+				detectedRegion = region;
+			}
+			debug::log("dispatch: login decrypted with the gateway key for {} ({:016X}); server_rand_key={:016X}", region, seed, *session.serverRandKey);
+			return true;
+		}
 		crypto::xorpad::initialSeed = previous;
-		debug::log("dispatch: no region key decrypted the login response");
+		if (probe) return false;// quietly: most probed messages aren't the login
+		{
+			std::scoped_lock lock{*dataMutex};
+			keyFailed = true;
+		}
+		debug::log("dispatch: no region key decrypted the login response (the game may have updated past this data version)");
 		return false;
 	}
 
@@ -277,6 +371,15 @@ struct Pcap {
 	inline void processMessageBody(std::span<const uint8_t> messageBytes, int64_t unixSeconds) {
 		if (messageBytes.size() < KCP::MessageHeader::size) return;
 		KCP::MessageHeader messageHeader = KCP::MessageHeader::fromBytes(messageBytes);
+		bool recheck = false;
+		{
+			std::scoped_lock lock{*dataMutex};
+			++messagesSeen;
+			++messagesSinceLogin;
+			recheck = messagesSeen % 200 == 0;
+		}
+		// Re-check the status now and then, so a stuck capture can explain itself (outside the lock: the handler takes it).
+		if (recheck) onEventUpdate.notify();
 
 		auto body = messageBytes
 				  | std::views::drop(KCP::MessageHeader::size + messageHeader.headLength)
@@ -286,11 +389,43 @@ struct Pcap {
 
 		// Login: the token response is the only packet encrypted with the region key alone. Every login starts a new
 		// session key, so reset and try the region keys (the remembered one first) until one decrypts it.
+		// After a patch the login may arrive under a new command ID. Until a login is found, try likely messages as
+		// the login too (a wrong guess simply fails to decrypt), and remember which command it was.
+		bool isLogin = messageHeader.commandId == datamine.cmdPlayerGetTokenScRsp;
+		if (!isLogin && !loginFound && messageHeader.bodyLength >= 64 && messageHeader.bodyLength <= 4096 && loginProbes < 400) {
+			++loginProbes;
+			auto saved = session;
+			session = crypto::Session{};
+			if (detectRegionAndServerKey(body, true)) {
+				isLogin = true;
+				debug::log("dispatch: the login arrived as command {} (data files say {})", messageHeader.commandId, datamine.cmdPlayerGetTokenScRsp);
+			} else {
+				session = saved;
+			}
+			if (isLogin) {
+				std::scoped_lock lock{*dataMutex};
+				decodedMessages.loginCmd = messageHeader.commandId;
+				loginFound = true;
+				++loginSerial;
+				keyFailed = false;
+				messagesSinceLogin = 0;
+				discsLoaded = enginesLoaded = agentsLoaded = false;
+				pendingChanges = 0;
+			}
+			if (isLogin) {
+				onEventUpdate.notify();
+				return;
+			}
+		}
 		if (messageHeader.commandId == datamine.cmdPlayerGetTokenScRsp) {
 			session = crypto::Session{};
 			if (detectRegionAndServerKey(body)) {
 				std::scoped_lock lock{*dataMutex};
 				++loginSerial;
+				loginFound = true;
+				decodedMessages.loginCmd = messageHeader.commandId;
+				keyFailed = false;
+				messagesSinceLogin = 0;
 				discsLoaded = enginesLoaded = agentsLoaded = false;
 				pendingChanges = 0;
 			}
@@ -310,6 +445,10 @@ struct Pcap {
 		}
 
 		if (decrypted.empty()) return;
+		{
+			std::scoped_lock lock{*dataMutex};
+			if (keepRawPackets) decodedMessages.messages.push_back({messageHeader.commandId, decrypted});
+		}
 		auto fields = std::make_shared<google::protobuf::UnknownFieldSet>();
 		if (!fields->ParseFromArray(decrypted.data(), static_cast<int>(decrypted.size()))) {
 			debug::log("Failed to parse decrypted body as protobuf for cmd {} ({} bytes)", messageHeader.commandId, decrypted.size());
@@ -402,6 +541,7 @@ struct Pcap {
 		auto direction = outgoing ? serialization::Direction::outgoing : serialization::Direction::incoming;
 		processPacket(data, rawPacket->getPacketTimeStamp().tv_sec, direction);
 
+		std::scoped_lock lock{*dataMutex};
 		if (keepRawPackets) {
 			capturedPackets.packets.emplace_back(serialization::Packet{
 				.direction = direction,
