@@ -69,7 +69,7 @@ jobs:
 
       - name: Configure
         shell: cmd
-        run: cmake -B build -G "Ninja Multi-Config" -DCMAKE_C_COMPILER="%CLANG_BIN%\clang.exe" -DCMAKE_CXX_COMPILER="%CLANG_BIN%\clang++.exe"
+        run: cmake -B build -G "Ninja Multi-Config" -DCMAKE_C_COMPILER="%CLANG_BIN%\clang.exe" -DCMAKE_CXX_COMPILER="%CLANG_BIN%\clang++.exe" -DARCHIVER_BUILD=${{ github.run_number }}
 
       - name: Save vcpkg binary cache
         if: always()
@@ -109,6 +109,33 @@ jobs:
           Get-ChildItem -Recurse $out | Select-Object FullName, Length | Format-Table -AutoSize
           Compress-Archive -Path "$out\*" -DestinationPath "dist\ZZZ-Disc-Archiver.zip" -Force
 
+      # Self-update files: update.json lists the program files (name, size, SHA-256) and is signed with the
+      # ARCHIVER_UPDATE_KEY secret; the Archiver checks that signature against its built-in public key
+      # (tools/update/update-public-key.pem) before installing anything.
+      - name: Sign self-update files
+        id: sign
+        if: github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          UPDATE_KEY: ${{ secrets.ARCHIVER_UPDATE_KEY }}
+        run: |
+          if (-not $env:UPDATE_KEY) { Write-Warning "No ARCHIVER_UPDATE_KEY secret: publishing without self-update files"; "signed=false" >> $env:GITHUB_OUTPUT; exit 0 }
+          $files = Get-ChildItem dist\ZZZ-Disc-Archiver -File | Where-Object { $_.Extension -in '.exe', '.dll' }
+          $list = @(foreach ($f in $files) { [ordered]@{ name = $f.Name; sha256 = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower(); size = $f.Length } })
+          $json = [ordered]@{ build = ${{ github.run_number }}; files = $list } | ConvertTo-Json -Depth 4 -Compress
+          [System.IO.File]::WriteAllText("dist\update.json", $json, (New-Object System.Text.UTF8Encoding $false))
+          $key = Join-Path $env:RUNNER_TEMP "update-key.pem"
+          [System.IO.File]::WriteAllText($key, $env:UPDATE_KEY)
+          openssl dgst -sha256 -sign $key -out dist\update.json.sig dist\update.json
+          Remove-Item $key
+          openssl dgst -sha256 -verify tools\update\update-public-key.pem -signature dist\update.json.sig dist\update.json
+          if ($LASTEXITCODE -ne 0) { throw "The secret doesn't match tools/update/update-public-key.pem" }
+          New-Item -ItemType Directory -Force -Path dist\update | Out-Null
+          Copy-Item $files.FullName dist\update
+          Move-Item dist\update.json, dist\update.json.sig dist\update
+          Get-Content dist\update\update.json
+          "signed=true" >> $env:GITHUB_OUTPUT
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -124,7 +151,9 @@ jobs:
           body: |
             Download **ZZZ-Disc-Archiver.zip**, extract it, and run `ZZZ-Disc-Archiver.exe` (it asks for administrator rights), then log in to the game.
             Your export is saved to the `exports` folder next to the program (`latest.json` is always the newest). Press **Save updated export** after changing discs in game.
-          files: dist\ZZZ-Disc-Archiver.zip
+          files: |
+            dist\ZZZ-Disc-Archiver.zip
+            dist\update\*
           make_latest: true
 
       - name: Remove older builds

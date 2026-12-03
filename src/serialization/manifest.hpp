@@ -2,6 +2,7 @@
 
 #include "glaze/glaze.hpp"// IWYU pragma: keep
 #include "string"
+#include "cstdint"
 #include "util/serializable.hpp"
 
 namespace serialization {
@@ -10,6 +11,7 @@ namespace serialization {
 
 	struct Manifest {
 		std::string version;
+		uint32_t revision = 0;// fixes published for the same game version (this fork's data only)
 
 		static inline const Manifest &get() {
 			static auto manifest = util::serializable::fromFile<Manifest>(manifestPath);

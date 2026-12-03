@@ -31,6 +31,9 @@ target_compile_features(zzz_packet_capture PUBLIC cxx_std_23)
 set_target_properties(zzz_packet_capture PROPERTIES OUTPUT_NAME "ZZZ-Disc-Archiver")
 target_include_directories(zzz_packet_capture PRIVATE src)
 target_compile_definitions(zzz_packet_capture PRIVATE NOMINMAX)
+# Release builds get their build number (the GitHub Actions run number) so the program can tell when a newer one is out
+set(ARCHIVER_BUILD "0" CACHE STRING "Build number (0 = local build, never self-updates)")
+target_compile_definitions(zzz_packet_capture PRIVATE ARCHIVER_BUILD=${ARCHIVER_BUILD})
 
 if(WIN32)
     # Require admin privileges for packet capture
@@ -44,7 +47,7 @@ if(WIN32)
         "$<$<NOT:$<CONFIG:Debug>>:LINKER:/ENTRY:mainCRTStartup>"
     )
 
-    target_link_libraries(zzz_packet_capture PRIVATE advapi32 tdh)
+    target_link_libraries(zzz_packet_capture PRIVATE advapi32 tdh winhttp)
 endif()
 add_dependencies(zzz_packet_capture Assets)
 

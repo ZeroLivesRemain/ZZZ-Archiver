@@ -3,6 +3,7 @@
 #include "src/dispatch/dispatch.hpp"
 #include "ui/home.hpp"
 #include "util/debug.hpp"
+#include "util/update.hpp"
 
 #ifdef _WIN32
 #include <windows.h>
@@ -39,6 +40,8 @@ int main(int argc, char **argv) {
 		}
 		return 0;
 	}
+
+	update::cleanupOldFiles();// files left by a previous self-update
 
 	auto systemTheme = Theme::getSystemAccentColor();
 

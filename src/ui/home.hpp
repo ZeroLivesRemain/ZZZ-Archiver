@@ -5,6 +5,8 @@
 #include "data/exportSettings.hpp"
 #include "util/appSettings.hpp"
 #include "util/autoExport.hpp"
+#include "util/update.hpp"
+#include <atomic>
 #include <memory>
 #include <functional>
 #include <mutex>
@@ -55,6 +57,19 @@ namespace ui {
 
 			void updateData();
 			void checkForDataUpdate();       // mid-session: download newer data files; they're used after a restart
+
+			// Updates (see util/update.hpp)
+			std::optional<update::DataOffer> dataOffer{}; // newer data found at startup
+			std::optional<update::AppOffer> appOffer{};   // newer program build available
+			bool updating = false;                        // installing right now
+			std::string updateMessage{};                  // result / progress of an update
+			bool waitingForUpdate = false;                // this game version can't be read and no update exists yet
+			bool autoRecoverStarted = false;              // the automatic update after a failed decode ran this session
+			std::shared_ptr<std::atomic<bool>> recheckRunning = std::make_shared<std::atomic<bool>>(false);
+			// automatic: started because the game couldn't be read. severe: login seen but unreadable (pause capture if nothing to install).
+			void checkForUpdates(bool automatic, bool severe);
+			void installAppUpdate();
+			void startRecheckLoop();
 			void initializeData();
 
 			void dispose() override {
