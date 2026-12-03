@@ -17,6 +17,7 @@ namespace serialization {
 	//  - a child block holding repeated discs and repeated W-Engines (the item sync), and
 	//  - a separate child block holding repeated agents (the agent sync).
 	// For game version 3.3 this resolves to command 515: item block field 3 (discs 6, W-Engines 4), agent block field 7 (agents 14).
+	// For 3.4 (data worked out from captures): command 3283, item block field 2, discs 10; W-Engines, agents and removals not known yet.
 	struct SyncLayout {
 		uint16_t cmd = 0;
 		int32_t itemField = 0;            // field of the notification holding the item sync block
@@ -74,7 +75,8 @@ namespace serialization {
 					const int32_t d = repeatedOf(child, discType);
 					const int32_t w = repeatedOf(child, weaponType);
 					const int32_t a = repeatedOf(child, avatarType);
-					if (d && w && !layout.itemField) {
+					// 3.3 had discs and W-Engines in one block; for 3.4 only the disc list is known so far, so either is enough.
+					if ((d || w) && !layout.itemField) {
 						layout.itemField = f.number;
 						layout.discField = d;
 						layout.weaponField = w;

@@ -27,6 +27,10 @@ nap=[
  {'name':'GetAvatarDataScRsp_34','cmd_id':3943,'fields':[F(15,'AvatarInfo_34',rep=True)]},
  {'name':'AvatarInfo_34','cmd_id':None,'fields':[F(13,x=3580),F(9,x=12384),F(5,x=6077),F(11,x=8300),F(4,x=5852),F(7,'AvatarSkill_34',rep=True),F(10,'DressedEquip_34',rep=True)]},
  {'name':'AvatarSkill_34','cmd_id':None,'fields':[F(4,x=3808),F(13,x=4662)]},
+ # In-session sync (command 3283, from a capture of locking and levelling discs): item block 2 holds changed discs in 10.
+ # W-Engine / agent changes and removal lists weren't in the capture, so they're left out.
+ {'name':'PlayerSyncScNotify_34','cmd_id':3283,'fields':[F(2,'ItemSync_34')]},
+ {'name':'ItemSync_34','cmd_id':None,'fields':[F(10,'DiscInfo_34',rep=True)]},
  {'name':'DressedEquip_34','cmd_id':None,'fields':[F(1,x=5116),F(8,x=1215)]},
 ]
 json.dump(dm,open('/home/claude/cap/out/datamine.json','w'),indent=1)
